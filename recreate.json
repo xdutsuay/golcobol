@@ -1,0 +1,467 @@
+{
+  "$schema_note": "This is a recreation specification, not a runtime config. An agent given ONLY this file plus an empty directory should be able to rebuild the entire ZMF Codebase Scanner prototype faithfully. It is intentionally verbose. Read top to bottom.",
+  "project": {
+    "name": "zmf-codebase-scanner",
+    "one_line": "Batch IBM z/OS COBOL tool that inventories a ChangeMan ZMF application over SERNET XML services, extracts CALL/COPY/EXEC dependencies, categorises every component for a GitHub migration, and emits a categorisation report, a Graphviz DOT graph, and a JSON manifest.",
+    "author": "KAUSTUBH TRIPATHI",
+    "date_written": "2026-06-10",
+    "scanner_version": "1.0.0",
+    "language": "IBM Enterprise COBOL for z/OS (V5.1+ required)",
+    "execution_environment": "z/OS batch only. Does NOT run on macOS/Linux. Requires SERNET / ChangeMan ZMF Reflective Workspace active on the target LPAR, plus the SERXMLRQ stub and ZMF load libraries in STEPLIB.",
+    "language_feature_dependencies": [
+      "EXIT PARAGRAPH (Enterprise COBOL V5.1+) — used by all XML/source subprograms",
+      "FUNCTION TRIM (V5.1+) — used by the JSON emitter in CMZSCNR",
+      "STRING ... WITH POINTER — used by the JSON emitter",
+      "Reference modification buf(pos:len) — used pervasively by all scanners",
+      "INDEXED BY on a LINKAGE SECTION table — CMZXMLCP sets P-COMP-IDX over the caller's table",
+      "If the shop is on COBOL V4.2 or earlier: EXIT PARAGRAPH must be rewritten as GO TO an exit label, and FUNCTION TRIM must be replaced by pre-trimmed work fields."
+    ],
+    "design_status": "Prototype / design spike. Static audit passes (scripts/audit_workspace.py = 0 findings). NOT yet compiled or run on a live LPAR. Do NOT claim production-ready without a z/OS test.",
+    "coding_conventions": {
+      "columns": "Fixed-format COBOL, code in cols 8-72, comment banners use '*' in col 7.",
+      "comment_banners": "Each paragraph is preceded by a *---...---* banner box. Program headers use a *===...===* box with PROGRAM/AUTHOR/DATE/PURPOSE/PARMS.",
+      "subprograms": "Every subprogram ends every logical exit path with GOBACK. NEVER STOP RUN in a subprogram. Only the main program CMZSCNR uses STOP RUN (in 000-MAIN and 990-ABEND).",
+      "naming": "WS- working storage, P- linkage parameters, WCE- component table entry, WDE- dependency table entry, WGM- github map entry, SER- sernet plist.",
+      "minimal_scope": "Do not refactor the CMZSCNR flow when extending; add modules and targeted fixes only."
+    }
+  },
+
+  "build": {
+    "compile": {
+      "program": "IGYCRCTL",
+      "parm": "RENT,RMODE(ANY),AMODE(31),NODYNAM,LIST",
+      "members_to_compile_in_this_order": [
+        "CMZSCNR", "CMZSRCCB", "CMZSRCJC", "CMZSRCPL", "CMZSRCAS",
+        "CMZXMLPK", "CMZXMLCP", "CMZXMLSRC"
+      ],
+      "syslib": ["CMN.CMNZMF.COPYLIB (ZMF copybooks, optional for prototype)", "SYS1.MACLIB"]
+    },
+    "link_edit": {
+      "program": "IEWL",
+      "parm": "RENT,RMODE(ANY),AMODE(31),LIST,MAP,XREF",
+      "syslib": ["CMN.SERCOMC.LOADLIB", "CMN.CMNZMF.LOADLIB", "CEE.SCEELKED"],
+      "target_load_module": "YOUR.CMZSCNR.LOADLIB(CMZSCNR)",
+      "include_order": [
+        "CMZSCNR", "CMZSRCCB", "CMZSRCJC", "CMZSRCPL", "CMZSRCAS",
+        "CMZXMLPK", "CMZXMLCP", "CMZXMLSR (note: 8-char member name truncation of CMZXMLSRC for the OBJ PDS)",
+        "SERXMLRQ (from SYSLIB)"
+      ],
+      "entry": "CMZSCNR",
+      "name": "CMZSCNR(R)",
+      "note": "All eight COBOL modules link into ONE load module named CMZSCNR. The subprograms are statically bound (NODYNAM). A ready-made job is files/CMPLNK.jcl."
+    }
+  },
+
+  "external_dependencies": {
+    "SERXMLRQ": "SERNET request handler stub, provided by the ZMF install in CMN.SERCOMC.LOADLIB. Called via CALL 'SERXMLRQ' USING WS-SERNET-PLIST. The agent does NOT write this; it is resolved at link time.",
+    "CEE3ABD": "Language Environment controlled-abend service. Called from 990-ABEND with the numeric abend code."
+  },
+
+  "zmf_sernet_integration": {
+    "transport": "SERNET XML over the Reflective Workspace TCP port (default 6060). One synchronous request/response at a time.",
+    "plist_layout_WS-SERNET-PLIST": {
+      "SER-FUNCTION": "PIC X(8) — 'CONNECT ', 'INVOKE  ', 'DISCNCT '",
+      "SER-APPL": "PIC X(4)",
+      "SER-USERID": "PIC X(8)",
+      "SER-PASSWORD": "PIC X(8)",
+      "SER-HOST": "PIC X(64)",
+      "SER-PORT": "PIC 9(5)",
+      "SER-RC": "PIC S9(8) COMP",
+      "SER-REASON": "PIC X(256)",
+      "SER-REQUEST-PTR": "POINTER",
+      "SER-REQUEST-LEN": "PIC S9(8) COMP",
+      "SER-RESPONSE-PTR": "POINTER",
+      "SER-RESPONSE-LEN": "PIC S9(8) COMP",
+      "SER-HANDLE": "PIC X(8)"
+    },
+    "services": {
+      "8700": "CMN8700I — list packages by application. Request built in CMZSCNR 410. Parsed by CMZXMLPK.",
+      "8500": "CMN8500I — list components in one package. Request built in CMZSCNR 436. Parsed by CMZXMLCP.",
+      "8600": "CMN8600I — retrieve component source. Request built in CMZSCNR 455. Payload repacked by CMZXMLSRC, then parsed by the CMZSRC* scanners."
+    },
+    "xml_request_encoding": "Built with STRING using literal '<?xml version=\"1.0\" encoding=\"IBM-1047\"?>' and X'25' (EBCDIC newline) between elements.",
+    "xml_tag_assumptions": {
+      "warning": "These element names are ASSUMED. Real ZMF responses may differ (e.g. <pkgName> vs <packageId>, <componentType> vs <type>). On first live run, DISPLAY the first 500 bytes of WS-XML-RESPONSE and adjust the tag literals in CMZXMLPK/CMZXMLCP/CMZXMLSRC if extraction returns empty.",
+      "8700_package": ["<package>", "<packageId>...</packageId>", "<pkgStatus>...</pkgStatus>"],
+      "8500_component": ["<component>", "<name>...</name>", "<type>...</type>", "<status>...</status>"],
+      "8600_source": ["<source>...</source> containing either repeated <line>...</line> OR raw text split on X'25'"]
+    }
+  },
+
+  "shared_data_structures": {
+    "note": "These group items are DEFINED in CMZSCNR working-storage and REDEFINED identically in each subprogram's LINKAGE SECTION. Field names, PIC clauses, and order MUST match exactly across caller and callee or the CALL will corrupt storage.",
+    "WS-COMP-TABLE": {
+      "WS-COMP-MAX": "PIC S9(8) COMP VALUE 50000",
+      "WS-COMP-COUNT": "PIC S9(8) COMP VALUE 0 (IN/OUT index)",
+      "WS-COMP-ENTRY OCCURS 50000 INDEXED BY WS-COMP-IDX": {
+        "WCE-NAME": "PIC X(8)",
+        "WCE-TYPE": "PIC X(3) — one of COB CPY JCL PRC PLI ASM REX CLT OTH",
+        "WCE-PACKAGE": "PIC X(10)",
+        "WCE-STATUS": "PIC X(10)",
+        "WCE-CATEGORY": "PIC X(20) — filled by 600-CATEGORISE, left blank by CMZXMLCP",
+        "WCE-GITHUB-DIR": "PIC X(60) — filled by 600-CATEGORISE",
+        "WCE-DEP-START": "PIC S9(8) COMP",
+        "WCE-DEP-END": "PIC S9(8) COMP"
+      }
+    },
+    "WS-DEP-TABLE": {
+      "WS-DEP-MAX": "PIC S9(8) COMP VALUE 200000",
+      "WS-DEP-COUNT": "PIC S9(8) COMP VALUE 0 (IN/OUT)",
+      "WS-DEP-ENTRY OCCURS 200000 INDEXED BY WS-DEP-IDX": {
+        "WDE-FROM-NAME": "PIC X(8)",
+        "WDE-FROM-TYPE": "PIC X(3)",
+        "WDE-TO-NAME": "PIC X(8)",
+        "WDE-TO-TYPE": "PIC X(3)",
+        "WDE-DEP-TYPE": "PIC X(6) — 'CALL  ', 'COPY  ', 'EXEC  ', 'STEPLIB' (6 chars, trailing spaces)"
+      }
+    },
+    "WS-XML-RESPONSE": "PIC X(32768) — single shared buffer reused for 8700, 8500, and 8600 responses. Large source members may truncate here.",
+    "WS-XML-REQUEST": "PIC X(4096)"
+  },
+
+  "programs": [
+    {
+      "member": "CMZSCNR",
+      "file": "files/CMZSCNR.cbl",
+      "kind": "MAIN batch program",
+      "approx_lines": 1775,
+      "paragraph_count": 64,
+      "intention": "Orchestrate the whole scan: read parms, connect, walk packages -> components -> source, categorise, then write the three outputs and disconnect.",
+      "top_level_flow_000-MAIN": [
+        "100-INITIALISE", "200-READ-PARMS", "300-CONNECT-ZMF",
+        "400-SCAN-PACKAGES", "500-BUILD-DEPENDENCY-GRAPH",
+        "600-CATEGORISE-COMPONENTS", "700-WRITE-REPORTS",
+        "800-WRITE-DOT-GRAPH", "900-WRITE-JSON-MANIFEST",
+        "999-TERMINATE", "STOP RUN"
+      ],
+      "files_dd": {
+        "SYSIN": "FB 80 — scanner control parameters (keyword=value, * comment)",
+        "ZMFCONN": "FB 80 — SERNET connection config (keyword=value)",
+        "RPTCAT": "FBA 133 sysout — categorisation report",
+        "DOTFILE": "FB 200 sequential — Graphviz digraph",
+        "JSONOUT": "FB 200 sequential — JSON manifest fragments (concatenate to one document)",
+        "WRKVSAM": "Indexed KSDS WORK-VSAM — declared as an in-memory overflow store (RECORD KEY WV-COMP-KEY, ALT KEY WV-PKG-KEY); present in FILE SECTION but the prototype primarily uses the in-core tables."
+      },
+      "sysin_parms": {
+        "APPL": "X(4) REQUIRED — ZMF application code",
+        "SUBSYS": "X(4) — SERNET subsystem name",
+        "PKGFROM": "9(10) — package range low (0=all)",
+        "PKGTO": "9(10) — package range high (0=all)",
+        "SCANDEPS": "X(1) Y/N — retrieve+parse source for dependencies",
+        "DOTOUT": "X(1) Y/N — emit DOT",
+        "JSONOUT": "X(1) Y/N — emit JSON",
+        "MAXDEPTH": "9(2) — recursive scan depth (default 05)",
+        "STATUS": "X(10) — package status filter ALL/DEV/FRZ/APR/DIS/BAS"
+      },
+      "zmfconn_parms": {
+        "LPAR": "X(8) REQUIRED", "PORT": "9(5) REQUIRED",
+        "USERID": "X(8)", "PASSWORD": "X(8)"
+      },
+      "abend_codes": {
+        "U1000": "SERNET connection failed (300-CONNECT-ZMF)",
+        "U1001": "Invalid/missing SYSIN or ZMFCONN parms (230-VALIDATE-PARMS, file opens)",
+        "U1002": "Package list / SERNET invoke failed (420-INVOKE-SERNET)",
+        "U1003": "Component table overflow (>= WS-COMP-MAX, 437-PARSE-COMP-RESPONSE)"
+      },
+      "category_to_github_dir_map_110": {
+        "COB": "src/cobol/programs", "CPY": "src/cobol/copybooks",
+        "JCL": "jcl/jobs", "PRC": "jcl/procs", "PLI": "src/pli/programs",
+        "ASM": "src/assembler", "REX": "src/rexx", "CLT": "src/clist",
+        "OTH": "other"
+      },
+      "calls_out": [
+        {"para": "300", "target": "SERXMLRQ", "args": 1, "using": ["WS-SERNET-PLIST"], "purpose": "CONNECT"},
+        {"para": "420", "target": "SERXMLRQ", "args": 1, "using": ["WS-SERNET-PLIST"], "purpose": "INVOKE (shared by 8700/8500/8600)"},
+        {"para": "431", "target": "CMZXMLPK", "args": 5, "using": ["WS-XML-RESPONSE", "WS-PARSE-POS", "WS-TEMP-PACKAGE", "WS-TEMP-STATUS", "WS-XML-RC"]},
+        {"para": "437", "target": "CMZXMLCP", "args": 5, "using": ["WS-XML-RESPONSE", "WS-COMP-TABLE", "WS-COMP-COUNT", "WS-TEMP-PACKAGE", "WS-XML-RC"]},
+        {"para": "456", "target": "CMZXMLSRC", "args": 2, "using": ["WS-XML-RESPONSE", "WS-XML-RC"]},
+        {"para": "460", "target": "CMZSRCCB", "args": 5, "using": ["WS-XML-RESPONSE", "WS-PARSE-POS", "WS-COMP-NAME-W", "WS-DEP-TABLE", "WS-XML-RC"], "loop": "called repeatedly until RC=8 (one line per call)"},
+        {"para": "470", "target": "CMZSRCJC", "args": 5, "using": ["WS-XML-RESPONSE", "WS-COMP-NAME-W", "WS-COMP-TYPE-W", "WS-DEP-TABLE", "WS-XML-RC"], "note": "called once for JCL and once for PRC component types"},
+        {"para": "480", "target": "CMZSRCPL", "args": 4, "using": ["WS-XML-RESPONSE", "WS-COMP-NAME-W", "WS-DEP-TABLE", "WS-XML-RC"]},
+        {"para": "490", "target": "CMZSRCAS", "args": 4, "using": ["WS-XML-RESPONSE", "WS-COMP-NAME-W", "WS-DEP-TABLE", "WS-XML-RC"]},
+        {"para": "990", "target": "CEE3ABD", "args": 1, "using": ["WS-ABEND-CODE"]}
+      ],
+      "paragraphs": [
+        {"name": "000-MAIN", "intent": "Driver; performs the 10-step flow then STOP RUN."},
+        {"name": "100-INITIALISE", "intent": "Banner, CURRENT-DATE, open SYSIN/ZMFCONN input + RPTCAT/DOTFILE/JSONOUT output, perform 110."},
+        {"name": "110-INIT-GH-MAP-TABLE", "intent": "Populate the 9-row WS-GH-MAP-TABLE (type -> category text -> github dir)."},
+        {"name": "200-READ-PARMS", "intent": "Read SYSIN then ZMFCONN to EOF, then 230-VALIDATE-PARMS."},
+        {"name": "210-PARSE-PARM-LINE", "intent": "UNSTRING on '=' into keyword/value; EVALUATE keyword into WS-PARM-* fields."},
+        {"name": "220-PARSE-CONN-LINE", "intent": "Same for connection keywords LPAR/PORT/USERID/PASSWORD."},
+        {"name": "230-VALIDATE-PARMS", "intent": "Abend U1001 if APPL blank or LPAR/PORT missing."},
+        {"name": "300-CONNECT-ZMF", "intent": "Build CONNECT plist, CALL SERXMLRQ, save handle, abend U1000 on failure."},
+        {"name": "400-SCAN-PACKAGES", "intent": "410 build pkg request -> 420 invoke -> 430 parse -> 440 scan each."},
+        {"name": "410-BUILD-PKG-LIST-REQUEST", "intent": "STRING the 8700 XML with applName + pkgStatus filter."},
+        {"name": "420-INVOKE-SERNET", "intent": "Shared INVOKE: set request/response pointers+lengths, CALL SERXMLRQ, abend U1002 on RC."},
+        {"name": "430-PARSE-PKG-LIST-RESPONSE", "intent": "Loop 431 until parse pos exhausted or comp table full."},
+        {"name": "431-EXTRACT-PACKAGES", "intent": "CALL CMZXMLPK; on RC=0 perform 435, else set parse pos to end."},
+        {"name": "435-ADD-PACKAGE-COMPONENTS", "intent": "For one package: 436 build + 420 invoke + 437 parse."},
+        {"name": "436-BUILD-COMP-LIST-REQUEST", "intent": "STRING the 8500 XML with packageId."},
+        {"name": "437-PARSE-COMP-RESPONSE", "intent": "CALL CMZXMLCP; warn on RC; abend U1003 if table full."},
+        {"name": "440-SCAN-EACH-PACKAGE", "intent": "If SCANDEPS=Y, loop all components calling 450."},
+        {"name": "450-SCAN-COMPONENT-SOURCE", "intent": "EVALUATE WCE-TYPE -> 460/470/480/490; CPY and OTHER skipped."},
+        {"name": "460-SCAN-COBOL-SOURCE", "intent": "455 fetch then loop CALL CMZSRCCB line-by-line until RC=8."},
+        {"name": "455-FETCH-COMPONENT-SOURCE", "intent": "STRING the 8600 XML, 420 invoke, then 456 extract."},
+        {"name": "456-EXTRACT-SOURCE", "intent": "CALL CMZXMLSRC to repack XML payload into 80-col records; warn on RC=4/8."},
+        {"name": "470-SCAN-JCL-SOURCE", "intent": "455 fetch then CALL CMZSRCJC (full buffer)."},
+        {"name": "480-SCAN-PLI-SOURCE", "intent": "455 fetch then CALL CMZSRCPL."},
+        {"name": "490-SCAN-ASM-SOURCE", "intent": "455 fetch then CALL CMZSRCAS."},
+        {"name": "500-BUILD-DEPENDENCY-GRAPH", "intent": "Display dependency count (graph emission happens in 800)."},
+        {"name": "600-CATEGORISE-COMPONENTS", "intent": "Loop all components: 610 assign category + 620 increment counters, then total."},
+        {"name": "610-ASSIGN-CATEGORY", "intent": "EVALUATE WCE-TYPE -> set WCE-CATEGORY + WCE-GITHUB-DIR from the map."},
+        {"name": "620-INCREMENT-COUNTERS", "intent": "EVALUATE WCE-TYPE -> bump the per-type counter."},
+        {"name": "700-WRITE-REPORTS", "intent": "710 header, 720 summary, 730 detail, 740 github tree."},
+        {"name": "710-RPT-HEADER", "intent": "Title + application/subsystem lines."},
+        {"name": "720-RPT-SUMMARY", "intent": "Per-type counts via 721, plus totals."},
+        {"name": "721-WRITE-SUMMARY-LINE", "intent": "EVALUATE idx 1..9 -> one count line per type with github path."},
+        {"name": "730-RPT-COMPONENT-DETAIL", "intent": "Column header + one detail line per component."},
+        {"name": "740-RPT-GITHUB-STRUCTURE", "intent": "ASCII tree of the proposed GitHub repo layout."},
+        {"name": "800-WRITE-DOT-GRAPH", "intent": "digraph header + graph attrs, then 810/820/830/840, then closing brace."},
+        {"name": "810-DOT-NODE-STYLES", "intent": "Per-type node style definitions (shape/colour)."},
+        {"name": "820-DOT-SUBGRAPH-BY-TYPE", "intent": "Perform 821..826 cluster subgraphs."},
+        {"name": "821-DOT-SUBGRAPH-COB", "intent": "cluster_COBOL nodes."},
+        {"name": "822-DOT-SUBGRAPH-CPY", "intent": "cluster_COPY nodes."},
+        {"name": "823-DOT-SUBGRAPH-JCL", "intent": "cluster_JCL nodes."},
+        {"name": "824-DOT-SUBGRAPH-PRC", "intent": "cluster_PROC nodes."},
+        {"name": "825-DOT-SUBGRAPH-PLI", "intent": "cluster_PLI nodes."},
+        {"name": "826-DOT-SUBGRAPH-OTHER", "intent": "cluster_OTHER (ASM/REX/CLT/OTH) nodes."},
+        {"name": "830-DOT-EDGES", "intent": "One directed edge per dependency, colour/style by dep type."},
+        {"name": "840-DOT-LEGEND", "intent": "cluster_legend with sample nodes."},
+        {"name": "900-WRITE-JSON-MANIFEST", "intent": "Driver: 901 header, 902 gh struct, 903 summary, 904 components, 906 dependencies, 908 close."},
+        {"name": "901-JSON-HEADER", "intent": "application/subsystem/scan_date/scanner_version/total_components/total_dependencies. Uses STRING WITH POINTER + FUNCTION TRIM for bare integers."},
+        {"name": "902-JSON-GH-STRUCT", "intent": "Emit the github_structure object."},
+        {"name": "903-JSON-SUMMARY", "intent": "Emit summary{} by setting WS-CNT-EMIT-* and performing 9031 nine times."},
+        {"name": "9031-EMIT-COUNT", "intent": "Append \"KEY\":N to the summary line, comma-separated, leading-comma suppressed by WS-CNT-EMIT-FIRST."},
+        {"name": "904-JSON-COMPONENTS", "intent": "Open components array; loop 905 per component."},
+        {"name": "905-EMIT-COMPONENT", "intent": "Emit one component object; trailing comma except last (WS-COMP-IDX < WS-COMP-COUNT)."},
+        {"name": "906-JSON-DEPENDENCIES", "intent": "Close components, open dependencies array; loop 907."},
+        {"name": "907-EMIT-DEPENDENCY", "intent": "Emit one dependency object; trailing comma except last."},
+        {"name": "908-JSON-CLOSE", "intent": "Emit ']}' to close the document."},
+        {"name": "999-TERMINATE", "intent": "Summary DISPLAYs, DISCNCT via SERXMLRQ, CLOSE files, set RETURN-CODE."},
+        {"name": "990-ABEND", "intent": "Display abend code, CALL CEE3ABD, STOP RUN."}
+      ],
+      "json_emitter_correctness_rules": [
+        "Use STRING WITH POINTER (not chained STRING ... DELIMITED SPACE then append ',') so embedded spaces in WCE-CATEGORY/WCE-GITHUB-DIR do not truncate the comma.",
+        "Move COMP counters to a PIC Z(7)9 edit field then FUNCTION TRIM(... LEADING) so JSON numbers are bare integers, never zero-padded or space-padded.",
+        "Trailing comma between array elements only when index < count.",
+        "Concatenating the JSONOUT FB-200 records in order yields ONE valid JSON document (verified shape: application, subsystem, scan_date, scanner_version, total_components, total_dependencies, github_structure, summary, components[], dependencies[])."
+      ]
+    },
+
+    {
+      "member": "CMZSRCCB",
+      "file": "files/CMZSRCCB.cbl",
+      "kind": "Subprogram — COBOL source scanner",
+      "approx_lines": 152,
+      "paragraph_count": 10,
+      "intention": "Iterative one-line-per-call scanner. Caller passes a cursor; each call reads the next 80-col line, classifies it, optionally appends a dependency, advances the cursor, and returns RC=0 (more) or RC=8 (EOF).",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768)", "P-PARSE-POS PIC S9(8) COMP (IN/OUT cursor)", "P-COMP-NAME PIC X(8)", "P-DEP-TABLE", "P-RC PIC S9(8) COMP"],
+      "detects": {
+        "CALL 'pgm'": "cols 12-17 = \"CALL '\"; UNSTRING from col 18 delimited by apostrophe -> CALL dep, TO-TYPE COB",
+        "COPY book": "cols 12-16 = 'COPY '; UNSTRING from col 17 delimited by space/'.' -> COPY dep, TO-TYPE CPY",
+        "EXEC CICS": "-> dep TO-NAME 'CICSDEP', TO-TYPE SYS, DEP-TYPE EXEC",
+        "EXEC SQL": "-> dep TO-NAME 'DB2DEP', TO-TYPE SYS, DEP-TYPE EXEC"
+      },
+      "skips": "Comment lines (col 7 = '*').",
+      "from_type_emitted": "COB",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-GET-NEXT-LINE", "200-SCAN-LINE", "210-CHECK-CALL", "220-CHECK-COPY", "230-CHECK-EXEC", "300-ADD-DEPENDENCY-CALL", "310-ADD-DEPENDENCY-COPY", "320-ADD-DEPENDENCY-EXEC"]
+    },
+
+    {
+      "member": "CMZSRCJC",
+      "file": "files/CMZSRCJC.cbl",
+      "kind": "Subprogram — JCL source scanner",
+      "approx_lines": 104,
+      "paragraph_count": 5,
+      "intention": "Full-buffer (not iterative) scanner: walks every 80-col line in one call, extracts program and proc dependencies from JCL EXEC statements.",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768)", "P-COMP-NAME PIC X(8)", "P-COMP-TYPE PIC X(3) (JCL or PRC)", "P-DEP-TABLE", "P-RC PIC S9(8) COMP"],
+      "detects": {
+        "EXEC PGM=xxx": "cols 12-20 = 'EXEC PGM='; -> dep TO-TYPE COB, DEP-TYPE EXEC",
+        "EXEC PROC=xxx": "cols 12-21 = 'EXEC PROC='; -> dep TO-TYPE PRC, DEP-TYPE EXEC",
+        "EXEC xxx (short proc)": "cols 12-16 = 'EXEC ' and not PGM=/PROC=; -> dep TO-TYPE PRC"
+      },
+      "skips": "Lines not starting '//' or starting '//*'.",
+      "from_type_emitted": "P-COMP-TYPE (JCL or PRC, passed by caller)",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-SCAN-JCL-STMT", "200-ADD-PGM-DEP", "210-ADD-PROC-DEP"]
+    },
+
+    {
+      "member": "CMZSRCPL",
+      "file": "files/CMZSRCPL.cbl",
+      "kind": "Subprogram — PL/I source scanner (was missing; created)",
+      "approx_lines": 160,
+      "paragraph_count": 6,
+      "intention": "Full-buffer scanner mirroring CMZSRCJC. Walks 80-col lines, detects PL/I CALL and %INCLUDE. Stops if dep table full.",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768)", "P-COMP-NAME PIC X(8)", "P-DEP-TABLE", "P-RC PIC S9(8) COMP"],
+      "detects": {
+        "%INCLUDE member": "scan cols 1-72 for '%INCLUDE'; UNSTRING following text delimited by spaces/';'/','/'(' -> COPY dep, TO-TYPE CPY",
+        "CALL pgmname(...)": "scan for 'CALL '; UNSTRING following text delimited by spaces/'('/';'/',' -> CALL dep, TO-TYPE PLI"
+      },
+      "from_type_emitted": "PLI",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-CHECK-INCLUDE", "200-CHECK-CALL", "300-ADD-CALL-DEP", "310-ADD-COPY-DEP"],
+      "reference_parser": "files/CMZSRCJC.cbl"
+    },
+
+    {
+      "member": "CMZSRCAS",
+      "file": "files/CMZSRCAS.cbl",
+      "kind": "Subprogram — HLASM source scanner (was missing; created)",
+      "approx_lines": 162,
+      "paragraph_count": 6,
+      "intention": "Full-buffer scanner mirroring CMZSRCJC for Assembler. Detects CALL and COPY operations anywhere in cols 1-71.",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768)", "P-COMP-NAME PIC X(8)", "P-DEP-TABLE", "P-RC PIC S9(8) COMP"],
+      "detects": {
+        "CALL pgmname": "scan for ' CALL ' (leading space disambiguates from labels); UNSTRING operand delimited by spaces/','/'(' -> CALL dep, TO-TYPE ASM",
+        "COPY member": "scan for ' COPY '; -> COPY dep, TO-TYPE CPY"
+      },
+      "skips": "Comment lines (col 1 = '*').",
+      "from_type_emitted": "ASM",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-CHECK-CALL", "200-CHECK-COPY", "300-ADD-CALL-DEP", "310-ADD-COPY-DEP"],
+      "reference_parser": "files/CMZSRCJC.cbl"
+    },
+
+    {
+      "member": "CMZXMLPK",
+      "file": "files/CMZXMLPK.cbl",
+      "kind": "Subprogram — 8700 package list XML parser (was missing; created)",
+      "approx_lines": 195,
+      "paragraph_count": 6,
+      "intention": "Iterative lightweight tag scanner (no XML DOM). Each call advances the cursor to the next <package> block, extracts packageId + status, advances past </package>. Caller loops until RC=8.",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768)", "P-PARSE-POS PIC S9(8) COMP (IN/OUT cursor)", "P-PACKAGE PIC X(10) (OUT)", "P-STATUS PIC X(10) (OUT)", "P-RC PIC S9(8) COMP (OUT: 0=found, 8=EOF, 12=parse error)"],
+      "method": "INSPECT-style substring search via PERFORM VARYING over reference-modified slices; max length-bounded; tolerant of X'25' line breaks.",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-FIND-OPEN-PACKAGE", "200-EXTRACT-PACKAGE-ID", "300-EXTRACT-STATUS", "400-ADVANCE-PAST-CLOSE"],
+      "production_alternative": "Comment notes production may use XMLPARSE intrinsic or HWTJXMLP."
+    },
+
+    {
+      "member": "CMZXMLCP",
+      "file": "files/CMZXMLCP.cbl",
+      "kind": "Subprogram — 8500 component list XML parser (was missing; created)",
+      "approx_lines": 300,
+      "paragraph_count": 8,
+      "intention": "Parse ALL <component> entries in one 8500 response in a single call, appending each to the caller's WS-COMP-TABLE with the current package stamped on every row. Leaves WCE-CATEGORY/WCE-GITHUB-DIR blank for CMZSCNR 600 to fill.",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768)", "P-COMP-TABLE (full group redefined in linkage)", "P-COMP-COUNT PIC S9(8) COMP (IN/OUT)", "P-PACKAGE PIC X(10)", "P-RC PIC S9(8) COMP (0=ok, 4=truncated/table full, 8=no components)"],
+      "type_mapping_215": {
+        "purpose": "Normalise ZMF component type code to the 3-char WCE-TYPE CMZSCNR expects; unknown -> OTH.",
+        "rules": "COB->COB, CPY/COP->CPY, JCL->JCL, PRC/PRO->PRC, PLI->PLI, ASM->ASM, REX->REX, CLT/CLI->CLT, else OTH"
+      },
+      "overflow": "Stops at P-COMP-MAX; caller (437) abends U1003 if table is full.",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-FIND-NEXT-COMPONENT", "200-EXTRACT-NAME", "210-EXTRACT-TYPE", "215-MAP-TYPE", "220-EXTRACT-STATUS", "300-APPEND-ENTRY"],
+      "linkage_table_note": "Declares its own P-COMP-ENTRY OCCURS 50000 INDEXED BY P-COMP-IDX over the caller's storage; field layout must match WS-COMP-TABLE exactly."
+    },
+
+    {
+      "member": "CMZXMLSRC",
+      "file": "files/CMZXMLSRC.cbl",
+      "kind": "Subprogram — 8600 source extractor (was the missing 'source_extraction_gap' fix)",
+      "approx_lines": 205,
+      "paragraph_count": 7,
+      "intention": "Fix the core gap: the 8600 response is XML, but the CMZSRC* scanners expect flat 80-col source. This repacks the <source> payload in-place into back-to-back 80-col records inside WS-XML-RESPONSE before any scanner runs.",
+      "procedure_division_using": ["P-SOURCE-BUF PIC X(32768) (IN: XML, OUT: packed 80-col source)", "P-RC PIC S9(8) COMP (0=ok, 4=no <source> tag, 8=malformed)"],
+      "handles_two_payload_shapes": [
+        "(1) <source><line>...</line><line>...</line></source> -> emit each <line> body as one 80-col record",
+        "(2) <source>raw text with X'25' newlines</source> -> split on X'25' into 80-col records"
+      ],
+      "behaviour_on_no_source": "Leaves buffer as-is and returns RC=4 (caller does a best-effort parse and DISPLAYs a warning).",
+      "exit": "GOBACK",
+      "paragraphs": ["000-MAIN", "100-LOCATE-SOURCE-BLOCK", "200-EXTRACT-LINE-TAGS", "210-EMIT-LINE", "300-EXTRACT-FROM-RAW-TEXT", "310-EMIT-RAW-LINE"],
+      "wired_into": "CMZSCNR 456-EXTRACT-SOURCE, performed at the end of 455-FETCH-COMPONENT-SOURCE."
+    }
+  ],
+
+  "jcl": [
+    {
+      "file": "files/CMZSCNR.jcl",
+      "intention": "Execute the scanner. STEP010 runs CMZSCNR; STEP020 (IKJEFT01) OCOPYs DOTFILE+JSONOUT to USS; STEP030 (BPXBATCH) renders the DOT with Graphviz.",
+      "steplib": ["YOUR.CMZSCNR.LOADLIB", "CMN.SERCOMC.LOADLIB", "CMN.CMNZMF.LOADLIB"],
+      "dd_inline": ["SYSIN (control parms)", "ZMFCONN (connection)"],
+      "uss_outputs": ["/u/zmfadmin/output/dependency-graph.dot", "/u/zmfadmin/output/components.json", "+ rendered .svg/.png"],
+      "header_documents": "Compile+link order and the full subprogram list (all 8 modules)."
+    },
+    {
+      "file": "files/CMPLNK.jcl",
+      "intention": "One job that compiles all 8 members (steps C010-C080 via IGYCRCTL) and link-edits them into CMZSCNR (LKED step via IEWL with an INCLUDE list + SERXMLRQ).",
+      "customise_before_submit": ["YOUR.SOURCE.PDS", "YOUR.OBJ.PDS", "YOUR.CMZSCNR.LOADLIB", "CMN.SERCOMC.LOADLIB", "CMN.CMNZMF.COPYLIB"],
+      "note": "CMZXMLSRC object member is named CMZXMLSR (8-char limit) in the OBJ PDS and INCLUDE list."
+    }
+  ],
+
+  "supporting_artifacts": {
+    "files/components.json": {
+      "kind": "SAMPLE artifact, NOT live output",
+      "marker": "Top-level \"_artifact_kind\": \"sample\" plus \"_artifact_note\".",
+      "totals": "total_components=8, total_dependencies=8-entry sample list trimmed to 6 (must match the array lengths or audit fails).",
+      "richer_than_live": "Includes github_filename, per-component dependency_count, flags{cics,db2}, and a migration_notes[] array that the live COBOL emitter does NOT produce.",
+      "recreate_rule": "When regenerating, keep total_components == len(components[]) and total_dependencies == len(dependencies[]) or scripts/audit_workspace.py will flag it."
+    },
+    "files/dependency-graph.dot": "SAMPLE Graphviz digraph richer than the live 800-WRITE-DOT-GRAPH emitter; treat as illustrative.",
+    "live_vs_sample_json_delta": {
+      "live_top_level": ["application", "subsystem", "scan_date", "scanner_version", "total_components", "total_dependencies", "github_structure", "summary", "components[]", "dependencies[]"],
+      "live_component_entry": ["name", "type", "category", "package", "status", "github_path"],
+      "live_dependency_entry": ["from", "from_type", "to", "to_type", "dep_type"],
+      "sample_only_fields": ["github_filename", "dependency_count", "flags", "migration_notes"]
+    }
+  },
+
+  "local_tooling": {
+    "scripts/audit_workspace.py": {
+      "intention": "Static gate run on macOS/Linux. Must report 0 findings.",
+      "checks": [
+        "No subprogram contains STOP RUN (CMZSRCCB/CMZSRCJC checked).",
+        "CALL argument counts in CMZSCNR match each subprogram's PROCEDURE DIVISION USING count (CMZSRCCB, CMZSRCJC).",
+        "Documented modules (CMZXMLPK, CMZXMLCP, CMZSRCPL, CMZSRCAS) referenced in files/README.md actually exist as files/*.cbl.",
+        "components.json total_components == len(components[]) and total_dependencies == len(dependencies[]).",
+        "If components.json has a 'summary' key and listed components < total_components it is flagged as a curated sample."
+      ],
+      "run": "python3 scripts/audit_workspace.py  (exit 0 = pass)"
+    },
+    "scripts/stage_prototype_repo.py": "Stages the prototype into staging/ in the proposed GitHub layout (run: python3 scripts/stage_prototype_repo.py --name zmf-codebase-scanner)."
+  },
+
+  "docs": {
+    "README.md": "Workspace overview, module list, sample-vs-live JSON note, runtime estimates, useful commands.",
+    "files/README.md": "Detailed program README: services table, compile/link, DOT shapes/colours, live JSON schema + delta, abend codes.",
+    "docs/runbook.md": "Current state, how it runs in Reflective Workspace, build path via CMPLNK.jcl, GitHub migration path, project name options."
+  },
+
+  "definition_of_done": [
+    "All 8 COBOL members exist as files/CMZ*.cbl and link into the CMZSCNR load module.",
+    "python3 scripts/audit_workspace.py reports 0 findings.",
+    "Every CMZSCNR CALL's argument count equals the target subprogram's PROCEDURE DIVISION USING count (see programs[].calls_out).",
+    "Every subprogram returns via GOBACK; only CMZSCNR uses STOP RUN.",
+    "CMZSCNR.jcl + CMPLNK.jcl document the compile+link order for all modules.",
+    "JSON emitter produces ONE valid JSON document when JSONOUT FB-200 records are concatenated.",
+    "README/runbook distinguish live output from sample artifacts.",
+    "Stretch (optional): extend the JSON emitter to include github_filename, dependency_count, flags, and migration_notes like the sample components.json."
+  ],
+
+  "recreation_steps_for_next_agent": [
+    "1. Create the shared WS-COMP-TABLE and WS-DEP-TABLE layouts first; they are the contract every module shares.",
+    "2. Write CMZSCNR with all 64 paragraphs and the 10-step 000-MAIN flow; stub the CALLs.",
+    "3. Write CMZSRCCB (iterative, RC=8 EOF) and CMZSRCJC (full-buffer) — these define the parser patterns the others mirror.",
+    "4. Write CMZSRCPL and CMZSRCAS mirroring CMZSRCJC's full-buffer style with 4-arg linkage.",
+    "5. Write CMZXMLPK (iterative, cursor) and CMZXMLCP (one-shot, fills table) using length-bounded substring search.",
+    "6. Write CMZXMLSRC to repack 8600 XML to 80-col records; wire into CMZSCNR 455/456.",
+    "7. Match each CALL's USING count exactly to the callee (see programs[].calls_out).",
+    "8. Build the JSON emitter using STRING WITH POINTER + FUNCTION TRIM (avoid the embedded-space truncation and zero-padding pitfalls).",
+    "9. Create CMZSCNR.jcl and CMPLNK.jcl listing all 8 modules.",
+    "10. Create the sample components.json (mark as sample, keep totals == array lengths) and dependency-graph.dot.",
+    "11. Run python3 scripts/audit_workspace.py until 0 findings.",
+    "12. Update README.md, files/README.md, docs/runbook.md to reflect live-vs-sample and the build path."
+  ],
+
+  "known_risks_for_first_zos_run": [
+    "XML tag names in CMZXMLPK/CMZXMLCP/CMZXMLSRC are assumed; verify against real CMN8700I/8500I/8600I responses and adjust literals.",
+    "WS-XML-RESPONSE is 32768 bytes; large source members truncate.",
+    "EXIT PARAGRAPH and FUNCTION TRIM require Enterprise COBOL V5.1+.",
+    "SET P-COMP-IDX over a linkage-section table (CMZXMLCP) should compile on V5+ but verify.",
+    "Scanner emits metadata only (DOT + JSON); it does NOT export per-component source files to USS/PDS (out of scope unless requested).",
+    "Do not treat components.json / dependency-graph.dot as guaranteed runtime output."
+  ]
+}
