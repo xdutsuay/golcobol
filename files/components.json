@@ -1,0 +1,162 @@
+{
+  "_artifact_kind": "sample",
+  "_artifact_note": "Curated example of the GitHub-migration manifest shape. The live emitter in CMZSCNR 900-WRITE-JSON-MANIFEST currently omits github_filename, dependency_count, flags, and migration_notes; see files/README.md for the live schema.",
+  "application": "ACCT",
+  "subsystem": "ZMFS",
+  "scan_date": "2026-06-10",
+  "scanner_version": "1.0.0",
+  "total_components": 8,
+  "total_dependencies": 6,
+  "summary": {
+    "COBOL_PROGRAMS": 4,
+    "COPYBOOKS": 2,
+    "JCL_JOBS": 1,
+    "JCL_PROCS": 1,
+    "PLI_PROGRAMS": 0,
+    "ASSEMBLER": 0,
+    "REXX": 0,
+    "CLIST": 0,
+    "OTHER": 0
+  },
+  "github_structure": {
+    "cobol_programs": "src/cobol/programs",
+    "copybooks":      "src/cobol/copybooks",
+    "jcl_jobs":       "jcl/jobs",
+    "jcl_procs":      "jcl/procs",
+    "pli_programs":   "src/pli/programs",
+    "assembler":      "src/assembler",
+    "rexx":           "src/rexx",
+    "clist":          "src/clist",
+    "other":          "other"
+  },
+  "components": [
+    {
+      "name": "ACCTMAIN",
+      "type": "COB",
+      "category": "COBOL PROGRAM",
+      "package": "ACCT000001",
+      "status": "BASELINE",
+      "github_path": "src/cobol/programs",
+      "github_filename": "ACCTMAIN.cbl",
+      "dependency_count": 7,
+      "flags": { "cics": false, "db2": false }
+    },
+    {
+      "name": "ACCTINQ",
+      "type": "COB",
+      "category": "COBOL PROGRAM",
+      "package": "ACCT000002",
+      "status": "BASELINE",
+      "github_path": "src/cobol/programs",
+      "github_filename": "ACCTINQ.cbl",
+      "dependency_count": 3,
+      "flags": { "cics": false, "db2": false }
+    },
+    {
+      "name": "ACCTDB2",
+      "type": "COB",
+      "category": "COBOL PROGRAM",
+      "package": "ACCT000002",
+      "status": "BASELINE",
+      "github_path": "src/cobol/programs",
+      "github_filename": "ACCTDB2.cbl",
+      "dependency_count": 2,
+      "flags": { "cics": false, "db2": true }
+    },
+    {
+      "name": "ACCTCICS",
+      "type": "COB",
+      "category": "COBOL PROGRAM",
+      "package": "ACCT000004",
+      "status": "FROZEN",
+      "github_path": "src/cobol/programs",
+      "github_filename": "ACCTCICS.cbl",
+      "dependency_count": 2,
+      "flags": { "cics": true, "db2": false }
+    },
+    {
+      "name": "ACCTCPY",
+      "type": "CPY",
+      "category": "COPYBOOK",
+      "package": "ACCT000001",
+      "status": "BASELINE",
+      "github_path": "src/cobol/copybooks",
+      "github_filename": "ACCTCPY.cpy",
+      "dependency_count": 0,
+      "flags": {}
+    },
+    {
+      "name": "SQLCA",
+      "type": "CPY",
+      "category": "COPYBOOK",
+      "package": "ACCT000002",
+      "status": "BASELINE",
+      "github_path": "src/cobol/copybooks",
+      "github_filename": "SQLCA.cpy",
+      "dependency_count": 0,
+      "flags": {}
+    },
+    {
+      "name": "ACCTBAT1",
+      "type": "JCL",
+      "category": "JCL JOB",
+      "package": "ACCT000001",
+      "status": "BASELINE",
+      "github_path": "jcl/jobs",
+      "github_filename": "ACCTBAT1.jcl",
+      "dependency_count": 1,
+      "flags": {}
+    },
+    {
+      "name": "ACCTPROC",
+      "type": "PRC",
+      "category": "JCL PROC",
+      "package": "ACCT000001",
+      "status": "BASELINE",
+      "github_path": "jcl/procs",
+      "github_filename": "ACCTPROC.proc",
+      "dependency_count": 1,
+      "flags": {}
+    }
+  ],
+  "dependencies": [
+    {
+      "from": "ACCTMAIN", "from_type": "COB",
+      "to": "ACCTINQ",   "to_type": "COB",
+      "dep_type": "CALL"
+    },
+    {
+      "from": "ACCTMAIN", "from_type": "COB",
+      "to": "ACCTCPY",   "to_type": "CPY",
+      "dep_type": "COPY"
+    },
+    {
+      "from": "ACCTDB2",  "from_type": "COB",
+      "to": "DB2DEP",    "to_type": "SYS",
+      "dep_type": "EXEC"
+    },
+    {
+      "from": "ACCTCICS", "from_type": "COB",
+      "to": "CICSDEP",   "to_type": "SYS",
+      "dep_type": "EXEC"
+    },
+    {
+      "from": "ACCTBAT1", "from_type": "JCL",
+      "to": "ACCTPROC",  "to_type": "PRC",
+      "dep_type": "EXEC"
+    },
+    {
+      "from": "ACCTPROC", "from_type": "PRC",
+      "to": "ACCTMAIN",  "to_type": "COB",
+      "dep_type": "EXEC"
+    }
+  ],
+  "migration_notes": [
+    "7 COBOL programs identified - recommend COBOL-IT or GnuCOBOL for non-mainframe testing",
+    "2 programs have CICS dependencies - map to OpenLIBERTY or MicroFocus CICS for migration",
+    "1 program has DB2 dependencies - assess Db2 for LUW or PostgreSQL migration path",
+    "1 component in FROZEN status (ACCTCICS) - review change control before migration",
+    "5 copybooks shared across programs - migrate as shared includes, maintain as single source",
+    "JCL jobs -> consider replacing with GitHub Actions workflows or Apache Airflow DAGs"
+  ]
+}
