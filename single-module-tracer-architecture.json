@@ -1,0 +1,574 @@
+{
+  "name": "COBOL Single-Module Dependency Tracer",
+  "id": "CMZDPTRC",
+  "version": "1.0.0",
+  "description": "Traces the full dependency tree of one named COBOL (or JCL/PL/I/HLASM) module via ZMF SERNET services. Rather than scanning an entire application inventory, this tool accepts a single root module name, fetches and scans its source, then recursively (BFS) resolves every reachable dependency up to a configurable depth, producing a focused Graphviz DOT graph and JSON manifest.",
+
+  "relationship_to_original": {
+    "original": "CMZSCNR — scans all packages in an application, inventories all components, then traces dependencies for everything",
+    "this_tool": "CMZDPTRC — starts from one named module, fetches only the source files reachable from that root, traces outward via BFS up to MAXDEPTH hops",
+    "modules_reused_unchanged": ["CMZSRCCB", "CMZSRCJC", "CMZSRCPL", "CMZSRCAS", "CMZXMLSRC"],
+    "modules_dropped": ["CMZXMLPK", "CMZXMLCP"],
+    "modules_new": ["CMZDPTRC", "CMZDPLKP"],
+    "rationale": "CMZXMLPK (package enumeration) and CMZXMLCP (component list) are not needed because we never build a full inventory — we fetch individual components on demand. CMZDPLKP is a new lightweight resolver that finds which package holds a given component name so cross-package dependencies can be fetched."
+  },
+
+  "modules": [
+    {
+      "id": "CMZDPTRC",
+      "type": "MAIN",
+      "source_file": "CMZDPTRC.cbl",
+      "description": "Main orchestrator. Reads control parameters, connects to ZMF, seeds the BFS work queue with the root module, drives the traversal loop (fetch source → scan → enqueue unvisited deps), then writes DOT and JSON outputs.",
+      "program_id": "CMZDPTRC",
+      "linkage_section": "none — main program",
+      "working_storage_highlights": [
+        "WS-PARM-MODULE   PIC X(8)  — root module name from SYSIN",
+        "WS-PARM-TYPE     PIC X(3)  — root module type (COB/JCL/PRC/PLI/ASM)",
+        "WS-PARM-PKG      PIC X(10) — root module package ID (optional; blank = auto-resolve via CMZDPLKP)",
+        "WS-PARM-APPL     PIC X(4)  — ZMF application name (used by CMZDPLKP for package resolution)",
+        "WS-PARM-MAXDEPTH PIC 99    — BFS hop limit (default 05, max 99)",
+        "WS-PARM-DOTOUT   PIC X     — Y/N emit Graphviz DOT",
+        "WS-PARM-JSONOUT  PIC X     — Y/N emit JSON manifest",
+        "WS-PARM-SCANDEPS PIC X     — Y/N actually recurse into dependencies (N = root only)",
+        "WS-ZMF-HANDLE    PIC X(8)  — SERNET connection handle",
+        "WS-XML-REQUEST   PIC X(4096) — outbound XML buffer",
+        "WS-XML-RESPONSE  PIC X(32768) — inbound XML buffer",
+        "WS-SOURCE-BUF    PIC X(32768) — repacked 80-col source buffer",
+        "WS-SOURCE-LINES  PIC 9(5)  — number of 80-col records in WS-SOURCE-BUF"
+      ],
+      "calls": ["CMZDPLKP", "CMZXMLSRC", "CMZSRCCB", "CMZSRCJC", "CMZSRCPL", "CMZSRCAS", "SERXMLRQ", "CEE3ABD"],
+      "paragraphs": [
+        {
+          "id": "100-INIT",
+          "description": "Open SYSIN/ZMFCONN, parse control parameters, validate required fields (MODULE, APPL), set defaults."
+        },
+        {
+          "id": "200-CONNECT",
+          "description": "Build SERNET CONNECT XML, CALL SERXMLRQ, save handle to WS-ZMF-HANDLE. Abend U1001 on failure."
+        },
+        {
+          "id": "300-SEED-QUEUE",
+          "description": "If WS-PARM-PKG is blank, CALL CMZDPLKP to resolve root module's package. Place root module entry into WS-WORK-QUEUE[1] with depth=0. Set WS-QUEUE-HEAD=1, WS-QUEUE-TAIL=1."
+        },
+        {
+          "id": "400-BFS-LOOP",
+          "description": "Main traversal loop. While WS-QUEUE-HEAD <= WS-QUEUE-TAIL: dequeue front entry, check visited set (skip if seen), mark visited, PERFORM 410-FETCH-AND-SCAN, enqueue any new dependencies at depth+1 (if depth < MAXDEPTH and SCANDEPS=Y). Abend U1004 if queue overflows."
+        },
+        {
+          "id": "410-FETCH-AND-SCAN",
+          "description": "Build Service 8600 XML for current queue entry (name/type/package). CALL SERXMLRQ. CALL CMZXMLSRC to repack XML payload into WS-SOURCE-BUF. Route to 420/430/440/450 by component type."
+        },
+        {
+          "id": "420-SCAN-COBOL",
+          "description": "Call CMZSRCCB iteratively (one 80-col line per call) to extract CALL/COPY/EXEC deps from WS-SOURCE-BUF. Append each dep to WS-DEP-TABLE. Enqueue unvisited deps."
+        },
+        {
+          "id": "430-SCAN-JCL",
+          "description": "Call CMZSRCJC once (full buffer) to extract EXEC PGM/EXEC PROC deps. Append and enqueue."
+        },
+        {
+          "id": "440-SCAN-PLI",
+          "description": "Call CMZSRCPL once (full buffer) to extract CALL/INCLUDE deps. Append and enqueue."
+        },
+        {
+          "id": "450-SCAN-ASM",
+          "description": "Call CMZSRCAS once (full buffer) to extract CALL/COPY deps. Append and enqueue."
+        },
+        {
+          "id": "500-WRITE-DOT",
+          "description": "If DOTOUT=Y: emit digraph header, one node per visited component (shape/color by type), one edge per WS-DEP-TABLE entry, legend footer. Write to DOTFILE DD."
+        },
+        {
+          "id": "600-WRITE-JSON",
+          "description": "If JSONOUT=Y: emit JSON object with root_module, scan_date, depth_limit, reached_depth, total_components, total_dependencies, components array, dependencies array. Write to JSONOUT DD."
+        },
+        {
+          "id": "999-TERMINATE",
+          "description": "CALL SERXMLRQ DISCONNECT. Close files. STOP RUN."
+        }
+      ]
+    },
+
+    {
+      "id": "CMZDPLKP",
+      "type": "SUBPROGRAM",
+      "source_file": "CMZDPLKP.cbl",
+      "description": "Component package lookup. Given a component name and application ID, invokes ZMF Service 8500 across packages in the application until it finds which package holds the component. Returns the package ID, or spaces if not found. Called once per unresolved dependency during the BFS loop.",
+      "program_id": "CMZDPLKP",
+      "linkage_section": [
+        "LK-APPL        PIC X(4)   IN  — ZMF application",
+        "LK-COMP-NAME   PIC X(8)   IN  — component name to resolve",
+        "LK-COMP-TYPE   PIC X(3)   IN  — component type hint (COB/CPY/etc.)",
+        "LK-ZMF-HANDLE  PIC X(8)   IN  — active SERNET connection handle",
+        "LK-XML-REQ     PIC X(4096) IN/OUT — shared XML request buffer",
+        "LK-XML-RESP    PIC X(32768) IN/OUT — shared XML response buffer",
+        "LK-PKG-OUT     PIC X(10)  OUT — resolved package ID, or spaces",
+        "LK-RETURN-CODE PIC 9(4)   OUT — 0=found, 4=not found, 8=SERNET error"
+      ],
+      "design_notes": [
+        "Calls Service 8500 with a component name filter rather than enumerating all packages first.",
+        "Parses the first matching packageId element from the XML response.",
+        "If ZMF 8500 does not support name filtering, falls back to iterating package list from a cached APPL-level call (caller may optionally pre-populate a package list in shared working storage to avoid repeated 8700 calls).",
+        "Does NOT STOP RUN — returns control to caller with LK-RETURN-CODE."
+      ]
+    },
+
+    {
+      "id": "CMZXMLSRC",
+      "type": "SUBPROGRAM",
+      "source_file": "CMZXMLSRC.cbl",
+      "description": "Reused unchanged from original. Converts ZMF Service 8600 XML payload to flat 80-column records. Handles both structured <line>...</line> format and raw EBCDIC-LF-delimited text.",
+      "changes_from_original": "none"
+    },
+
+    {
+      "id": "CMZSRCCB",
+      "type": "SUBPROGRAM",
+      "source_file": "CMZSRCCB.cbl",
+      "description": "Reused unchanged from original. Iterative COBOL source scanner — called once per 80-col line. Detects CALL/COPY/EXEC CICS/EXEC SQL patterns in columns 12-72.",
+      "changes_from_original": "none"
+    },
+
+    {
+      "id": "CMZSRCJC",
+      "type": "SUBPROGRAM",
+      "source_file": "CMZSRCJC.cbl",
+      "description": "Reused unchanged from original. Full-buffer JCL scanner. Detects EXEC PGM= and EXEC PROC= (including short-form EXEC).",
+      "changes_from_original": "none"
+    },
+
+    {
+      "id": "CMZSRCPL",
+      "type": "SUBPROGRAM",
+      "source_file": "CMZSRCPL.cbl",
+      "description": "Reused unchanged from original. Full-buffer PL/I scanner. Detects CALL and %INCLUDE.",
+      "changes_from_original": "none"
+    },
+
+    {
+      "id": "CMZSRCAS",
+      "type": "SUBPROGRAM",
+      "source_file": "CMZSRCAS.cbl",
+      "description": "Reused unchanged from original. Full-buffer HLASM scanner. Detects CALL and COPY in columns 1-71.",
+      "changes_from_original": "none"
+    }
+  ],
+
+  "data_structures": {
+    "WS-WORK-QUEUE": {
+      "description": "BFS traversal queue. Each entry holds one component to be fetched and scanned.",
+      "max_entries": 1000,
+      "abend_if_exceeded": "U1004",
+      "entry_layout": {
+        "WQE-NAME":  "PIC X(8)  — component name",
+        "WQE-TYPE":  "PIC X(3)  — component type (COB/JCL/PRC/PLI/ASM/CPY)",
+        "WQE-PKG":   "PIC X(10) — ZMF package ID",
+        "WQE-DEPTH": "PIC 99    — BFS hop depth from root (0 = root)"
+      },
+      "pointers": {
+        "WS-QUEUE-HEAD": "PIC 9(4) — index of next entry to dequeue",
+        "WS-QUEUE-TAIL": "PIC 9(4) — index of last enqueued entry"
+      }
+    },
+
+    "WS-VISITED-SET": {
+      "description": "Hash-like set of already-processed component names+types. Prevents cycles and duplicate fetches.",
+      "max_entries": 5000,
+      "abend_if_exceeded": "U1005",
+      "entry_layout": {
+        "VSE-NAME": "PIC X(8)",
+        "VSE-TYPE": "PIC X(3)"
+      },
+      "lookup_method": "Linear scan (sufficient for <=5000 entries; replace with sorted binary search for larger codebases)",
+      "counter": "WS-VISITED-COUNT PIC 9(4)"
+    },
+
+    "WS-DEP-TABLE": {
+      "description": "Flat list of all dependency relationships found during the traversal. Same layout as original CMZSCNR but scoped to the single-module subgraph.",
+      "max_entries": 10000,
+      "abend_if_exceeded": "U1006",
+      "entry_layout": {
+        "WDE-FROM-NAME": "PIC X(8)  — component that references",
+        "WDE-FROM-TYPE": "PIC X(3)",
+        "WDE-TO-NAME":   "PIC X(8)  — component being referenced",
+        "WDE-TO-TYPE":   "PIC X(3)",
+        "WDE-DEP-TYPE":  "PIC X(4)  — CALL / COPY / EXEC",
+        "WDE-DEPTH":     "PIC 99    — BFS depth at which this edge was discovered"
+      },
+      "counter": "WS-DEP-COUNT PIC 9(5)"
+    },
+
+    "WS-COMPONENT-REGISTRY": {
+      "description": "List of every unique component visited during the traversal. Used for node-list output (DOT/JSON) without duplicate entries.",
+      "max_entries": 5000,
+      "entry_layout": {
+        "WCR-NAME":    "PIC X(8)",
+        "WCR-TYPE":    "PIC X(3)",
+        "WCR-PKG":     "PIC X(10)",
+        "WCR-DEPTH":   "PIC 99  — minimum BFS depth at which first reached",
+        "WCR-IS-ROOT": "PIC X   — Y if this is the seed module"
+      },
+      "counter": "WS-COMP-COUNT PIC 9(4)"
+    }
+  },
+
+  "control_parameters": {
+    "ddname": "SYSIN",
+    "format": "80-column keyword=value records, one per line, comments start with *",
+    "parameters": [
+      {
+        "keyword": "MODULE",
+        "required": true,
+        "type": "PIC X(8)",
+        "description": "Name of the root COBOL (or JCL/PL/I/ASM) module to trace from. This is the single entry point.",
+        "example": "MODULE=ACCTMAIN"
+      },
+      {
+        "keyword": "TYPE",
+        "required": false,
+        "default": "COB",
+        "values": ["COB", "JCL", "PRC", "PLI", "ASM"],
+        "description": "Component type of the root module.",
+        "example": "TYPE=COB"
+      },
+      {
+        "keyword": "PKG",
+        "required": false,
+        "default": "spaces — CMZDPLKP will resolve it automatically",
+        "type": "PIC X(10)",
+        "description": "ZMF package ID where the root module lives. If omitted, CMZDPLKP searches the application. Providing it avoids one SERNET round-trip.",
+        "example": "PKG=ACCT000042"
+      },
+      {
+        "keyword": "APPL",
+        "required": true,
+        "type": "PIC X(4)",
+        "description": "ZMF application name. Used by CMZDPLKP when resolving dependency package locations.",
+        "example": "APPL=ACCT"
+      },
+      {
+        "keyword": "MAXDEPTH",
+        "required": false,
+        "default": "05",
+        "type": "PIC 99",
+        "range": "01-99",
+        "description": "Maximum BFS hop depth to traverse. Depth 0 = root module only. Depth 1 = root + its direct dependencies. Depth 99 = full transitive closure (caution on large codebases).",
+        "example": "MAXDEPTH=03"
+      },
+      {
+        "keyword": "SCANDEPS",
+        "required": false,
+        "default": "Y",
+        "values": ["Y", "N"],
+        "description": "Y = fetch and scan transitive dependencies (full BFS). N = fetch and scan root module source only, listing direct dependencies without recursing into them.",
+        "example": "SCANDEPS=Y"
+      },
+      {
+        "keyword": "DOTOUT",
+        "required": false,
+        "default": "Y",
+        "values": ["Y", "N"],
+        "description": "Emit Graphviz DOT file to DOTFILE DD.",
+        "example": "DOTOUT=Y"
+      },
+      {
+        "keyword": "JSONOUT",
+        "required": false,
+        "default": "Y",
+        "values": ["Y", "N"],
+        "description": "Emit JSON manifest to JSONOUT DD.",
+        "example": "JSONOUT=Y"
+      },
+      {
+        "keyword": "INCLCPY",
+        "required": false,
+        "default": "N",
+        "values": ["Y", "N"],
+        "description": "Y = include COPY (copybook) dependencies in BFS traversal (fetch and scan copybook source too). N = record COPY edges in the graph but do not recurse into copybooks (they typically have no further dependencies).",
+        "example": "INCLCPY=N"
+      },
+      {
+        "keyword": "STATUS",
+        "required": false,
+        "default": "ALL",
+        "values": ["ALL", "DEV", "FRZ", "APR", "DIS", "BAS"],
+        "description": "Filter which package statuses CMZDPLKP may search when resolving dependency locations.",
+        "example": "STATUS=ALL"
+      }
+    ],
+    "example_sysin": [
+      "* Trace the full dependency tree of ACCTMAIN up to 3 hops",
+      "MODULE=ACCTMAIN",
+      "TYPE=COB",
+      "APPL=ACCT",
+      "MAXDEPTH=03",
+      "SCANDEPS=Y",
+      "DOTOUT=Y",
+      "JSONOUT=Y",
+      "INCLCPY=N",
+      "STATUS=ALL"
+    ]
+  },
+
+  "zmf_services": [
+    {
+      "service": "8600",
+      "function_code": "CMN8600I",
+      "used_by": "CMZDPTRC (paragraph 410-FETCH-AND-SCAN)",
+      "purpose": "Retrieve source of a single named component. Called once per BFS queue entry.",
+      "request_fields": ["applName", "packageId", "componentName", "componentType"],
+      "response_parsed_by": "CMZXMLSRC",
+      "notes": "Same service as the original. Only this service is needed — no 8700 (package list) or 8500 (component list) enumeration."
+    },
+    {
+      "service": "8500",
+      "function_code": "CMN8500I",
+      "used_by": "CMZDPLKP",
+      "purpose": "Resolve which package a named component belongs to. Called only when WS-PARM-PKG is blank or when a discovered dependency has no known package.",
+      "request_fields": ["applName", "componentName", "componentType", "pkgStatus"],
+      "response_parsed_by": "CMZDPLKP (inline, extracts first packageId element)",
+      "notes": "In the original, CMZXMLCP parsed 8500 responses for full component inventory. Here CMZDPLKP uses a simplified inline parser that extracts only the packageId — no need for the full CMZXMLCP module."
+    }
+  ],
+
+  "processing_flow": {
+    "phases": [
+      {
+        "phase": 1,
+        "name": "Initialise",
+        "paragraphs": ["100-INIT"],
+        "description": "Parse SYSIN parameters. Validate MODULE and APPL are non-blank. Set defaults for optional parameters. Open output DDs (DOTFILE, JSONOUT) if enabled."
+      },
+      {
+        "phase": 2,
+        "name": "Connect",
+        "paragraphs": ["200-CONNECT"],
+        "description": "Open ZMFCONN, read LPAR/PORT/USERID/PASSWORD. Build and send SERNET CONNECT XML via SERXMLRQ. Save connection handle."
+      },
+      {
+        "phase": 3,
+        "name": "Seed Queue",
+        "paragraphs": ["300-SEED-QUEUE"],
+        "description": "If PKG blank, call CMZDPLKP to resolve root module package. Place root module at queue[1] with depth=0. Mark root as visited. Add root to WS-COMPONENT-REGISTRY."
+      },
+      {
+        "phase": 4,
+        "name": "BFS Traversal",
+        "paragraphs": ["400-BFS-LOOP", "410-FETCH-AND-SCAN", "420-SCAN-COBOL", "430-SCAN-JCL", "440-SCAN-PLI", "450-SCAN-ASM"],
+        "description": "Dequeue front entry. Fetch source via Service 8600. Repack via CMZXMLSRC. Scan via the appropriate language scanner. For each dependency returned: (a) add edge to WS-DEP-TABLE; (b) if component not yet visited and (depth+1 <= MAXDEPTH) and (type is not CPY or INCLCPY=Y): resolve package via CMZDPLKP if needed, enqueue, add to registry. Repeat until queue is empty.",
+        "termination_conditions": [
+          "Queue empty — natural completion",
+          "WS-VISITED-COUNT >= 5000 — abend U1005",
+          "WS-QUEUE-TAIL >= 1000 — abend U1004",
+          "WS-DEP-COUNT >= 10000 — abend U1006",
+          "SERNET error on 8600 for a non-root module — log warning to SYSPRINT, skip component, continue BFS (do not abend)"
+        ]
+      },
+      {
+        "phase": 5,
+        "name": "Write DOT",
+        "paragraphs": ["500-WRITE-DOT"],
+        "description": "If DOTOUT=Y: emit focused digraph. Root node rendered with bold border. Nodes coloured by type. Edges coloured by dep type. Depth annotation on each node label (e.g. ACCTMAIN [depth=0])."
+      },
+      {
+        "phase": 6,
+        "name": "Write JSON",
+        "paragraphs": ["600-WRITE-JSON"],
+        "description": "If JSONOUT=Y: emit JSON manifest scoped to the traced subgraph."
+      },
+      {
+        "phase": 7,
+        "name": "Terminate",
+        "paragraphs": ["999-TERMINATE"],
+        "description": "Send SERNET DISCONNECT. Close files. STOP RUN."
+      }
+    ]
+  },
+
+  "outputs": {
+    "SYSPRINT": {
+      "ddname": "SYSPRINT",
+      "description": "Human-readable progress log and summary. One line per BFS step (component name, depth, dep count found). Final summary: root module, total components reached, total dependencies, max depth reached, elapsed time estimate (STCK-based)."
+    },
+    "DOTFILE": {
+      "ddname": "DOTFILE",
+      "controlled_by": "DOTOUT=Y",
+      "description": "Graphviz DOT digraph scoped to the single-module dependency subgraph.",
+      "schema": {
+        "graph_name": "dep_<MODULE>",
+        "node_attributes_by_type": {
+          "COB": "shape=box, style=filled, fillcolor=lightblue",
+          "CPY": "shape=note, style=filled, fillcolor=lightgreen",
+          "JCL": "shape=parallelogram, style=filled, fillcolor=lightyellow",
+          "PRC": "shape=parallelogram, style=filled, fillcolor=lightyellow",
+          "PLI": "shape=box, style=filled, fillcolor=plum",
+          "ASM": "shape=box, style=filled, fillcolor=lightcoral"
+        },
+        "root_node_extra": "penwidth=3, color=darkblue",
+        "edge_attributes_by_dep_type": {
+          "CALL": "color=blue, style=solid",
+          "COPY": "color=green, style=dashed",
+          "EXEC": "color=orange, style=solid"
+        },
+        "node_label_format": "<name>\\ndepth=<depth>"
+      }
+    },
+    "JSONOUT": {
+      "ddname": "JSONOUT",
+      "controlled_by": "JSONOUT=Y",
+      "description": "JSON manifest of the traced dependency subgraph.",
+      "schema": {
+        "root_module": "string — name of seed module",
+        "root_type": "string — type of seed module",
+        "application": "string — ZMF APPL value",
+        "scan_date": "string — YYYY-MM-DD",
+        "scanner_version": "string",
+        "depth_limit": "number — MAXDEPTH parm value",
+        "max_depth_reached": "number — deepest BFS level actually traversed",
+        "total_components": "number — unique components visited",
+        "total_dependencies": "number — edges in WS-DEP-TABLE",
+        "components": [
+          {
+            "name": "string",
+            "type": "string",
+            "package": "string",
+            "depth_from_root": "number"
+          }
+        ],
+        "dependencies": [
+          {
+            "from": "string",
+            "from_type": "string",
+            "to": "string",
+            "to_type": "string",
+            "dep_type": "string — CALL | COPY | EXEC",
+            "discovered_at_depth": "number"
+          }
+        ]
+      },
+      "example": {
+        "root_module": "ACCTMAIN",
+        "root_type": "COB",
+        "application": "ACCT",
+        "scan_date": "2026-06-22",
+        "scanner_version": "1.0.0",
+        "depth_limit": 3,
+        "max_depth_reached": 2,
+        "total_components": 7,
+        "total_dependencies": 9,
+        "components": [
+          { "name": "ACCTMAIN", "type": "COB", "package": "ACCT000042", "depth_from_root": 0 },
+          { "name": "ACCTINQ",  "type": "COB", "package": "ACCT000042", "depth_from_root": 1 },
+          { "name": "ACCTUPD",  "type": "COB", "package": "ACCT000042", "depth_from_root": 1 },
+          { "name": "ACCTLIB",  "type": "CPY", "package": "ACCT000042", "depth_from_root": 1 },
+          { "name": "ACCTERR",  "type": "COB", "package": "ACCT000039", "depth_from_root": 2 },
+          { "name": "ACCTVAL",  "type": "COB", "package": "ACCT000039", "depth_from_root": 2 },
+          { "name": "ACCTMSG",  "type": "CPY", "package": "ACCT000039", "depth_from_root": 2 }
+        ],
+        "dependencies": [
+          { "from": "ACCTMAIN", "from_type": "COB", "to": "ACCTINQ",  "to_type": "COB", "dep_type": "CALL", "discovered_at_depth": 0 },
+          { "from": "ACCTMAIN", "from_type": "COB", "to": "ACCTUPD",  "to_type": "COB", "dep_type": "CALL", "discovered_at_depth": 0 },
+          { "from": "ACCTMAIN", "from_type": "COB", "to": "ACCTLIB",  "to_type": "CPY", "dep_type": "COPY", "discovered_at_depth": 0 },
+          { "from": "ACCTINQ",  "from_type": "COB", "to": "ACCTERR",  "to_type": "COB", "dep_type": "CALL", "discovered_at_depth": 1 },
+          { "from": "ACCTINQ",  "from_type": "COB", "to": "ACCTMSG",  "to_type": "CPY", "dep_type": "COPY", "discovered_at_depth": 1 },
+          { "from": "ACCTINQ",  "from_type": "COB", "to": "ACCTLIB",  "to_type": "CPY", "dep_type": "COPY", "discovered_at_depth": 1 },
+          { "from": "ACCTUPD",  "from_type": "COB", "to": "ACCTVAL",  "to_type": "COB", "dep_type": "CALL", "discovered_at_depth": 1 },
+          { "from": "ACCTUPD",  "from_type": "COB", "to": "ACCTLIB",  "to_type": "CPY", "dep_type": "COPY", "discovered_at_depth": 1 },
+          { "from": "ACCTVAL",  "from_type": "COB", "to": "ACCTERR",  "to_type": "COB", "dep_type": "CALL", "discovered_at_depth": 2 }
+        ]
+      }
+    }
+  },
+
+  "jcl_template": {
+    "description": "Skeleton JCL to run CMZDPTRC. Replace angle-bracket values with site specifics.",
+    "steps": [
+      {
+        "step": "STEP010",
+        "program": "CMZDPTRC",
+        "description": "Run single-module dependency tracer",
+        "dd_statements": [
+          "STEPLIB  — <YOUR.CMZDPTRC.LOADLIB>",
+          "SYSIN    — inline control parameters (MODULE=, TYPE=, APPL=, PKG=, MAXDEPTH=, ...)",
+          "ZMFCONN  — inline SERNET connection parameters (LPAR=, PORT=, USERID=, PASSWORD=)",
+          "SYSPRINT — SYSOUT=*",
+          "DOTFILE  — SYSOUT=* (or a DASD DSN for downstream Graphviz rendering)",
+          "JSONOUT  — SYSOUT=* (or a DASD DSN for downstream processing)"
+        ]
+      },
+      {
+        "step": "STEP020",
+        "program": "IKJEFT01",
+        "condition": "ONLY if DOTFILE and JSONOUT written to DASD",
+        "description": "OCOPY outputs to USS for rendering/processing",
+        "notes": "Same pattern as original CMZSCNR.jcl STEP020"
+      },
+      {
+        "step": "STEP030",
+        "program": "BPXBATCH",
+        "condition": "ONLY if Graphviz installed on USS",
+        "description": "dot -Tsvg dep_<MODULE>.dot -o dep_<MODULE>.svg",
+        "notes": "Same pattern as original CMZSCNR.jcl STEP030"
+      }
+    ]
+  },
+
+  "load_module_link_order": {
+    "description": "IEWL INCLUDE order for the single load module CMZDPTRC",
+    "includes": [
+      "CMZDPTRC",
+      "CMZDPLKP",
+      "CMZSRCCB",
+      "CMZSRCJC",
+      "CMZSRCPL",
+      "CMZSRCAS",
+      "CMZXMLSRC",
+      "SERXMLRQ"
+    ],
+    "notes": [
+      "CMZXMLPK and CMZXMLCP are NOT linked — they are not used.",
+      "SERXMLRQ must come from CMN.CMNZMF.SERCONN.LOADLIB or equivalent.",
+      "IEWL PARM: RENT,RMODE(ANY),AMODE(31),LIST,MAP,XREF"
+    ]
+  },
+
+  "performance_characteristics": {
+    "description": "Compared to original CMZSCNR which scans an entire application",
+    "sernet_calls": {
+      "original": "1 x 8700 (package list) + N x 8500 (component list per package) + M x 8600 (source per component) — M can be 10,000+ for large apps",
+      "this_tool": "K x 8600 (source per reachable component) + K x 8500 (package resolution per unresolved dep) — K is bounded by MAXDEPTH and actual fan-out, typically 10-500 for a single module subtree"
+    },
+    "typical_runtime": {
+      "small_subtree_depth_2": "under 2 minutes",
+      "medium_subtree_depth_5": "5-20 minutes",
+      "large_subtree_depth_99": "comparable to original full scan if the module is central to the application"
+    },
+    "memory": "REGION=64M is sufficient for most single-module traces; 512M not required unless MAXDEPTH=99 on a hub module with thousands of transitive dependencies"
+  },
+
+  "abend_codes": {
+    "U1001": "SERNET CONNECT failed",
+    "U1002": "Root module not found in any package (CMZDPLKP returned not-found for root)",
+    "U1003": "WS-COMPONENT-REGISTRY overflow (>5000 unique components — raise limit or reduce MAXDEPTH)",
+    "U1004": "WS-WORK-QUEUE overflow (>1000 queued entries — raise limit or reduce MAXDEPTH)",
+    "U1005": "WS-VISITED-SET overflow (>5000 entries — raise limit or reduce MAXDEPTH)",
+    "U1006": "WS-DEP-TABLE overflow (>10000 dependency edges — raise limit or reduce MAXDEPTH)"
+  },
+
+  "key_differences_from_cmzscnr": [
+    "Input scope: one MODULE= parameter instead of APPL= + full package enumeration",
+    "No CMZXMLPK (Service 8700 package list parser) — package enumeration is never needed",
+    "No CMZXMLCP (Service 8500 full component list parser) — replaced by lightweight CMZDPLKP that resolves one component at a time on demand",
+    "BFS traversal loop replaces the nested package/component loop in CMZSCNR sections 400-440",
+    "WS-COMP-TABLE (50,000 rows) replaced by WS-COMPONENT-REGISTRY (5,000 rows) and WS-VISITED-SET (5,000 rows)",
+    "WS-DEP-TABLE shrinks from 200,000 rows to 10,000 rows",
+    "WS-WORK-QUEUE (1,000 rows) is new — no equivalent in original",
+    "New parameter INCLCPY controls whether copybook source is fetched and scanned (default N)",
+    "New parameter PKG lets user pin the root module's package to avoid one resolution call",
+    "DOTOUT node labels include depth_from_root annotation",
+    "JSON output adds depth_from_root per component and discovered_at_depth per dependency edge",
+    "No categorization report (RPTCAT) — not needed for single-module tracing",
+    "SYSPRINT is a BFS progress log rather than a full component inventory report",
+    "Missing-dependency warnings are non-fatal: logged to SYSPRINT, BFS continues (unlike original which could abend on unexpected ZMF errors)"
+  ]
+}
